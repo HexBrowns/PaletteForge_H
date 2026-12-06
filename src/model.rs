@@ -195,6 +195,13 @@ impl Model {
             let p = self.pending.take().unwrap();
             self.status = p.prev_status;
         }
+        // 名前についての結果の文は、今の名前に合わせる（直したら消す）
+        if self.status.starts_with("名前を") {
+            let msg = if self.target == Target::Chara { self.name_message() } else { String::new() };
+            if self.status != msg {
+                self.status = msg;
+            }
+        }
     }
 
     /// 2 回目なら true を返して待ちを消す。1 回目（または別の操作）なら待ちを置いて `msg` を出し、false
@@ -250,18 +257,31 @@ impl Model {
             None => true,
         };
         if stale {
-            let needle = self.filter.trim().to_lowercase();
-            let idx: Vec<usize> = self
+            // 比べる前に両方をそろえ（全角/半角・大小・ひらがな/カタカナ）、先頭の一致 → 語の頭 → 途中 → 離れた一致の順に並べる（同点は台帳の並び）
+            let needle = crate::egui_input::normalize_for_search(self.filter.trim());
+            let mut scored: Vec<(usize, u32)> = self
                 .ledger
                 .characters
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| needle.is_empty() || e.name.to_lowercase().contains(&needle))
-                .map(|(i, _)| i)
+                .filter_map(|(i, e)| {
+                    crate::egui_input::filter_score(&crate::egui_input::normalize_for_search(&e.name), &needle).map(|sc| (i, sc))
+                })
                 .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1));
+            let idx: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
             self.filtered = Some((self.filter.clone(), self.ledger_gen, idx));
         }
         &self.filtered.as_ref().unwrap().2
+    }
+
+    /// 書き出し先の名前を使えないときに出す文（空なら入力を促し、それ以外は理由を添える）
+    pub fn name_message(&self) -> String {
+        match storage::check_name(&self.name) {
+            _ if self.name.trim().is_empty() => "名前を入力してください".to_string(),
+            Err(e) => format!("名前を直してください: {e}"),
+            Ok(_) => String::new(),
+        }
     }
 
     pub fn file_names(&self) -> Option<[String; 2]> {
@@ -340,7 +360,7 @@ impl Model {
             Some(n) => n,
             None => {
                 self.pending = None;
-                self.status = "名前が不正（'.' は使えない・空にできない）".to_string();
+                self.status = self.name_message();
                 return;
             }
         };
@@ -353,7 +373,7 @@ impl Model {
 
         // 読み込んだ先と違う、既にある先へ書くときは確かめる（同じ名前のキャラを黙って上書きしない）
         if self.origin.as_ref() != Some(&identity) && self.target_exists(backend, &name, &names) {
-            let msg = format!("{shown} は既にあります。もう一度押すと、今の色で上書きします");
+            let msg = format!("{shown} は既にあります。もう一度押すと、今の色で Default の 2 枚（ライト・ダーク）を上書きします");
             if !self.confirmed(Action::Export, now, msg) {
                 return;
             }
@@ -463,9 +483,9 @@ impl Model {
         }
         let name = match storage::check_name(&self.name) {
             Ok(n) => n,
-            Err(e) => {
+            Err(_) => {
                 self.pending = None;
-                self.status = format!("名前が不正: {e}");
+                self.status = self.name_message();
                 return;
             }
         };
@@ -743,5 +763,22 @@ mod tests {
         assert_eq!(m.visible(), &[2]);
         m.filter = "  ".into();
         assert_eq!(m.visible().len(), 3);
+    }
+
+    /// 全角・カタカナでも当たり、先頭の一致が語の頭の一致より上に並ぶ
+    #[test]
+    fn filter_normalizes_and_ranks_prefix_first() {
+        let (mut m, _) = model_with(&["blue sakura", "Sakura", "さくら"]);
+        m.filter = "ＳＡＫ".into();
+        assert_eq!(m.visible(), &[1, 0], "先頭の一致（Sakura）が語の頭の一致（blue sakura）より上");
+        m.filter = "サクラ".into();
+        assert_eq!(m.visible(), &[2], "カタカナで打ってもひらがなの名前に当たる");
+    }
+
+    #[test]
+    fn filter_drops_scattered_matches() {
+        let (mut m, _) = model_with(&["chara_001", "chara_0101", "a0b0c1"]);
+        m.filter = "001".into();
+        assert_eq!(m.visible(), &[0], "字の順だけ合う名前（0101・a0b0c1）は絞り込みに残さない");
     }
 }

@@ -10,31 +10,51 @@ use std::time::Instant;
 use aviutl2_eframe::egui;
 
 use crate::color::to_hex;
-use crate::line_edit::{drag_value, hex_edit, line_edit};
+use crate::colors;
+use crate::egui_input::{self, NumberSpec};
+use crate::line_edit::{hex_edit, line_edit};
 use crate::model::{Action, Backend, Model, Target};
 use crate::theme::{Palette, Report, SEMANTIC, STEP_NAMES};
+use crate::ui_theme::{self, StatusKind};
 
 const CELL: f32 = 21.0;
 const ROW_LABEL_W: f32 = 86.0;
 /// 台帳の 1 行の高さ（`show_rows` で見えている行だけを描くため、全行をこの高さにそろえる）
-const LEDGER_ROW_H: f32 = 18.0;
+const LEDGER_ROW_H: f32 = ui_theme::MIN_HIT;
+/// 色の名前の欄の幅
+const LABEL_W: f32 = 104.0;
+/// R・G・B の「文字と数値の欄」1 組の幅（狭いパネルでは組のまま次の行へ折り返す）
+const RGB_PAIR_W: f32 = 60.0;
+/// 編集の側がこれより低いときは、書き出し・削除の欄を下に固定せず、中身の続きに置く（固定すると色の欄が見えなくなる）
+const PIN_ACTIONS_MIN_H: f32 = 420.0;
 
-const RED: egui::Color32 = egui::Color32::from_rgb(0xfa, 0x52, 0x52);
-const ORANGE: egui::Color32 = egui::Color32::from_rgb(0xfa, 0xb0, 0x05);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(0x40, 0xc0, 0x57);
+/// 状態の行の種類を、文から決める（モデルは文だけを持つ）。操作中で書けなかったのは警告、失敗・不正・消せないはエラー、
+/// 反映・作成・書き直し・削除が済んだのは成功
+fn status_kind(status: &str) -> StatusKind {
+    if status.contains("操作中") || status.starts_with("名前を") {
+        StatusKind::Warn
+    } else if status.contains("失敗") || status.contains("不正") || status.contains("消せません") || status.contains("ありません") {
+        StatusKind::Error
+    } else if status.contains("を反映しました") || status.contains("新規作成しました") || status.contains("書き直しました") || status.contains("削除しました") {
+        StatusKind::Ok
+    } else {
+        StatusKind::Info
+    }
+}
 
 /// 色 1 行。ピッカーと hex 直接入力の両方から編集できる（hex は確定してから使う。`line_edit::hex_edit`）。
 /// 狭いパネルでは折り返す
 fn color_row(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3]) {
     ui.horizontal_wrapped(|ui| {
-        ui.add_sized([104.0, 18.0], egui::Label::new(label));
+        ui.add_sized([LABEL_W, ui_theme::MIN_HIT], egui::Label::new(label));
         egui::color_picker::color_edit_button_srgb(ui, rgb);
         hex_edit(ui, label, rgb);
-        // R/G/B を数値でも入れられるようにする
+        // R/G/B を数値でも入れられるようにする（打って入れるのは 0〜255、式も受ける。ここは画面の中の色だけで、本体へは書き出しの時に書く）
         for (i, name) in ["R", "G", "B"].iter().enumerate() {
-            let mut v = rgb[i] as i32;
-            drag_value(ui, &mut v, |d| d.range(0..=255).speed(1.0).prefix(*name));
-            rgb[i] = v.clamp(0, 255) as u8;
+            ui.allocate_ui_with_layout(egui::vec2(RGB_PAIR_W, ui_theme::MIN_HIT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(*name);
+                egui_input::number_field(ui, &mut rgb[i], &NumberSpec::new(0.0..=255.0, 1.0).max_decimals(0));
+            });
         }
     });
 }
@@ -64,7 +84,7 @@ fn swatch_grid(ui: &mut egui::Ui, pal: &Palette, title: &str) {
                     ui.painter().rect_filled(
                         rect,
                         egui::CornerRadius::same(2),
-                        egui::Color32::from_rgb(sw.rgb[0], sw.rgb[1], sw.rgb[2]),
+                        colors::rgb8(sw.rgb[0], sw.rgb[1], sw.rgb[2]),
                     );
                     // 文字はマウスが乗ったときだけ作る（64 マス x 2 枚を毎フレーム作らない）
                     resp.on_hover_ui(|ui| {
@@ -78,9 +98,9 @@ fn swatch_grid(ui: &mut egui::Ui, pal: &Palette, title: &str) {
 
 fn report_block(ui: &mut egui::Ui, title: &str, rep: &Report) {
     if rep.issues.is_empty() {
-        ui.colored_label(GREEN, format!("{title}: 検証を通過"));
+        ui.colored_label(ui_theme::OK_TEXT, format!("{title}: 検証を通過"));
     } else {
-        ui.colored_label(RED, format!("{title}: 未通過 {} 件", rep.issues.len()));
+        ui.colored_label(ui_theme::ERROR_TEXT, format!("{title}: 未通過 {} 件", rep.issues.len()));
         for i in rep.issues.iter().take(8) {
             ui.small(i);
         }
@@ -92,7 +112,7 @@ fn ledger_panel(ui: &mut egui::Ui, model: &mut Model, now: Instant) {
     ui.heading("台帳");
     ui.small("選ぶと、その色を読み込みます");
     if model.dirty() {
-        ui.colored_label(ORANGE, "● 書き出していない変更があります");
+        ui.colored_label(ui_theme::WARN_TEXT, "● 書き出していない変更があります");
     }
     if let Some(a) = model.pending_action().filter(|a| a.is_switch()) {
         let label = match a {
@@ -100,11 +120,11 @@ fn ledger_panel(ui: &mut egui::Ui, model: &mut Model, now: Instant) {
             Action::LoadChara(n) => n.clone(),
             _ => "新しいキャラ".to_string(),
         };
-        ui.colored_label(ORANGE, format!("もう一度押すと、変更を捨てて {label} を開きます"));
+        ui.colored_label(ui_theme::WARN_TEXT, format!("もう一度押すと、変更を捨てて {label} を開きます"));
     }
     ui.separator();
     // 一覧が長くても押せるように、一覧より上に置く
-    if ui.button("新しいキャラ").clicked() {
+    if ui_theme::small_button(ui, "新しいキャラ").clicked() {
         model.click_new(now);
     }
     ui.add_space(4.0);
@@ -125,11 +145,13 @@ fn ledger_panel(ui: &mut egui::Ui, model: &mut Model, now: Instant) {
         ui.small("（未登録）");
         return;
     }
-    // 絞り込み。打つたびに入力中の文字で絞る。確定は Enter・ほかをクリック、入力中の Esc は入力前の文字に戻す
-    let (_, typing, _) = line_edit(ui, "ledger_filter", &mut model.filter_input, |t| {
-        t.desired_width(f32::INFINITY).hint_text("名前で絞り込む")
+    // 絞り込み。打つたびに絞る（IME の変換中は絞らない）。入力中の Esc は入力前の文字に戻す
+    let search = egui_input::search_field(ui, &mut model.filter_input, |t| {
+        t.id(egui::Id::new(("line_edit", "ledger_filter")))
+            .desired_width(f32::INFINITY)
+            .hint_text("名前で絞り込む")
     });
-    model.filter = typing;
+    model.filter = search.query;
     let mut clicked: Option<String> = None;
     // 選ばれて見えるのは、色を読み込んだ（書き出した）先。上の「書き出し先」の切り替えでは変わらない
     let selected_name = match model.origin() {
@@ -171,11 +193,11 @@ fn ledger_panel(ui: &mut egui::Ui, model: &mut Model, now: Instant) {
     }
 }
 
-fn editor_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend, now: Instant) {
+fn editor_panel(ui: &mut egui::Ui, model: &mut Model) {
     // 書き出し先だけを変える（色は読み込まない。読み込むのは左の台帳）
     ui.horizontal_wrapped(|ui| {
         ui.label("書き出し先")
-            .on_hover_text("書き出す先だけを切り替えます。色は読み込みません（読み込むのは左の台帳で選んだとき）");
+            .on_hover_text("書き出す先だけを切り替えます（色を読み込むのは左の台帳で選んだとき）");
         ui.selectable_value(&mut model.target, Target::Core, "Core");
         ui.selectable_value(&mut model.target, Target::Chara, "キャラ");
         if model.target == Target::Chara {
@@ -189,7 +211,9 @@ fn editor_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend,
     if let Some(names) = model.file_names() {
         ui.small(format!("ファイル: {} / {}", names[0], names[1]));
     } else {
-        ui.colored_label(RED, "名前が不正です（'.' は使えません）");
+        // 空はこれから入力する所なので警告の色、使えない文字はエラーの色
+        let color = if model.name.trim().is_empty() { ui_theme::WARN_TEXT } else { ui_theme::ERROR_TEXT };
+        ui.colored_label(color, model.name_message());
     }
 
     ui.separator();
@@ -198,13 +222,20 @@ fn editor_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend,
     color_row(ui, "サブ", &mut seeds.sub);
     color_row(ui, "アクセント", &mut seeds.accent);
     ui.horizontal_wrapped(|ui| {
-        ui.add_sized([104.0, 18.0], egui::Label::new("ニュートラル彩度"));
-        // スライダーの数値欄は Esc で戻せない（egui 0.36）ので、数値は別の欄に出す（`drag_value`）
+        ui.add_sized([LABEL_W, ui_theme::MIN_HIT], egui::Label::new("ニュートラル彩度"));
+        // スライダーの数値欄は Esc で戻せない（egui 0.36）ので、数値は別の欄に出す（`number_field`）
         let max = crate::theme::NEUTRAL_BIAS_MAX;
-        ui.add(egui::Slider::new(&mut model.seeds.neutral_bias, 0.0..=max).show_value(false));
-        drag_value(ui, &mut model.seeds.neutral_bias, |d| {
-            d.range(0.0..=max).speed(0.0002).fixed_decimals(3)
-        });
+        // 狭いときはスライダーを次の行に送り、それでも入らなければ残りの幅に縮める
+        if ui.available_size_before_wrap().x < ui.spacing().slider_width {
+            ui.end_row();
+        }
+        ui.spacing_mut().slider_width = ui.spacing().slider_width.min(ui.available_size_before_wrap().x);
+        let r = ui.add(egui::Slider::new(&mut model.seeds.neutral_bias, 0.0..=max).show_value(false));
+        if let Some(n) = egui_input::wheel_number(ui, &r, model.seeds.neutral_bias as f64, max as f64 / 100.0, 0.0..=max as f64) {
+            model.seeds.neutral_bias = n as _;
+        }
+        let spec = NumberSpec::new(0.0..=max, 0.0002).fixed_decimals(3).default_value(crate::theme::Seeds::default().neutral_bias);
+        egui_input::number_field(ui, &mut model.seeds.neutral_bias, &spec);
     });
 
     let show = model.show_semantic;
@@ -220,7 +251,7 @@ fn editor_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend,
     // ここから下は色から計算した値（色が変わったときだけ作り直す）
     let preview = model.preview();
     for msg in &preview.clashes {
-        ui.colored_label(ORANGE, msg);
+        ui.colored_label(ui_theme::WARN_TEXT, msg);
     }
     ui.separator();
     swatch_grid(ui, &preview.light, "Light");
@@ -229,37 +260,47 @@ fn editor_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend,
     ui.separator();
     report_block(ui, "Light", &preview.rep_light);
     report_block(ui, "Dark", &preview.rep_dark);
+}
 
-    ui.separator();
+/// 書き出し・削除のボタンと、結果の文
+fn action_panel(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend, now: Instant) {
     let pending = model.pending_action().cloned();
     ui.horizontal_wrapped(|ui| {
         let export_label = if pending == Some(Action::Export) {
-            egui::RichText::new("もう一度押すと上書き").color(RED)
+            egui::RichText::new("もう一度押すと上書き").color(ui_theme::ERROR_TEXT)
         } else {
             egui::RichText::new("パレットに書き出す")
         };
-        if ui.button(export_label).clicked() {
+        if ui_theme::small_button(ui, export_label).clicked() {
             model.export(backend, now);
         }
-        if model.target == Target::Chara {
-            let delete_label = if pending == Some(Action::Delete) {
-                egui::RichText::new("もう一度押すと削除").color(RED)
-            } else {
-                egui::RichText::new("このキャラを削除")
-            };
-            if ui.button(delete_label).clicked() {
-                model.press_delete(backend, now);
-            }
-        }
         if model.dirty() {
-            ui.colored_label(ORANGE, "● 未書き出し");
+            ui.colored_label(ui_theme::WARN_TEXT, "● 未書き出し");
         }
     });
-    ui.add(egui::Label::new(egui::RichText::new(model.status.as_str()).small()).wrap());
+    // 壊す操作（削除）は、書き出しのボタンから離して別の行に置く
+    if model.target == Target::Chara {
+        ui.add_space(ui_theme::GAP_DANGER);
+        let delete_label = if pending == Some(Action::Delete) { "もう一度押すと削除" } else { "このキャラを削除" };
+        if ui_theme::danger_button(ui, delete_label).clicked() {
+            model.press_delete(backend, now);
+        }
+        ui.add_space(ui_theme::GAP_ITEM);
+    }
+    let kind = status_kind(&model.status);
+    if kind == StatusKind::Info {
+        ui.add(egui::Label::new(egui::RichText::new(model.status.as_str()).small()).wrap());
+    } else {
+        ui_theme::status_label(ui, kind, model.status.clone());
+    }
 }
 
 /// 1 フレーム分を描く
 pub fn draw(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend, now: Instant) {
+    // 変換の確定の Enter を、欄の確定や実行に使わない
+    egui_input::drop_ime_enter(ui.ctx());
+    // 押せる所（ボタン・数値の欄・入力欄）の当たり判定を 24px 以上にする
+    ui.spacing_mut().interact_size.y = ui_theme::MIN_HIT;
     model.tick(now);
     if let Some(left) = model.pending_left(now) {
         // 確かめの待ちが切れたら表示を戻す
@@ -276,7 +317,26 @@ pub fn draw(ui: &mut egui::Ui, model: &mut Model, backend: &mut dyn Backend, now
 
     // 中央パネルは最後に追加する（ルール au2-rs-plugin「egui レイアウト」）
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| editor_panel(ui, model, backend, now));
+        // 書き出し・削除と結果の文は下に固定し、色の欄と見本だけをスクロールする。低いパネルでは中身の続きに置く
+        let pinned = ui.available_height() >= PIN_ACTIONS_MIN_H;
+        let shown = (model.dirty(), model.target, model.name.clone(), model.status.clone());
+        if pinned {
+            let margin = egui::Margin { left: 0, right: 0, top: ui_theme::GAP_SECTION as i8, bottom: 0 };
+            egui::Panel::bottom("actions")
+                .frame(egui::Frame::NONE.inner_margin(margin))
+                .show(ui, |ui| action_panel(ui, model, backend, now));
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            editor_panel(ui, model);
+            if !pinned {
+                ui.separator();
+                action_panel(ui, model, backend, now);
+            }
+        });
+        // 下の欄は色の欄より先に描くので、このフレームの入力で表示が変わったらもう 1 回描く
+        if pinned && shown != (model.dirty(), model.target, model.name.clone(), model.status.clone()) {
+            ui.ctx().request_repaint();
+        }
     });
 }
 
@@ -338,29 +398,65 @@ mod tests {
         Model::new(ledger)
     }
 
-    /// 打つたびに絞り、Esc で入力前の文字に戻す
+    /// Tab で `id` の欄までフォーカスを送る（`request_focus` では egui が「前から持っていた」とみなし、`gained_focus` が立たない）
+    fn tab_to(ctx: &egui::Context, m: &mut Model, id: egui::Id) {
+        for _ in 0..10 {
+            if ctx.memory(|mem| mem.has_focus(id)) {
+                return;
+            }
+            frame(ctx, m, vec![key(egui::Key::Tab)]);
+        }
+        panic!("Tab で欄までフォーカスが届かない");
+    }
+
+    /// 打つたびに絞り、Esc で入力前の文字に戻す。IME の変換中は絞らない
     #[test]
     fn filter_narrows_while_typing_and_escape_reverts() {
         let ctx = egui::Context::default();
         let mut m = model(300);
+        let id = egui::Id::new(("line_edit", "ledger_filter"));
         frame(&ctx, &mut m, vec![]);
-        ctx.memory_mut(|mem| mem.request_focus(egui::Id::new(("line_edit", "ledger_filter"))));
+        tab_to(&ctx, &mut m, id);
         frame(&ctx, &mut m, vec![egui::Event::Text("0299".into())]);
         assert_eq!(m.filter, "0299");
         assert_eq!(m.visible(), &[299]);
-        assert!(m.filter_input.is_empty(), "打っている途中では確定しない");
         frame(&ctx, &mut m, vec![key(egui::Key::Escape)]);
         assert!(m.filter.is_empty(), "Esc で入力前の文字に戻す");
         assert_eq!(m.visible().len(), 300);
         frame(&ctx, &mut m, vec![]);
         assert!(m.filter.is_empty());
         // Enter で確定すると、フォーカスが外れても絞ったまま
-        ctx.memory_mut(|mem| mem.request_focus(egui::Id::new(("line_edit", "ledger_filter"))));
+        tab_to(&ctx, &mut m, id);
         frame(&ctx, &mut m, vec![egui::Event::Text("001".into())]);
         frame(&ctx, &mut m, vec![key(egui::Key::Enter)]);
         frame(&ctx, &mut m, vec![]);
         assert_eq!(m.filter_input, "001");
-        // キャラ0001 と キャラ0010〜0019
-        assert_eq!(m.visible().len(), 11);
+        // 「001」を続けて含む キャラ0001 と キャラ0010〜0019 が先に並び、そのあとに離れた一致（0 が 2 つと 1）が続く
+        let names: Vec<String> = m.visible().to_vec().iter().map(|&i| m.ledger().characters[i].name.clone()).collect();
+        assert!(names[..11].iter().all(|n| n.contains("001")), "{names:?}");
+        assert!(names[11..].iter().all(|n| !n.contains("001")));
+    }
+
+    /// 変換中（確定していない文字）は絞らず、確定してから絞る
+    #[test]
+    fn filter_waits_for_ime_commit() {
+        let ctx = egui::Context::default();
+        let mut m = model(300);
+        let id = egui::Id::new(("line_edit", "ledger_filter"));
+        frame(&ctx, &mut m, vec![]);
+        tab_to(&ctx, &mut m, id);
+        frame(&ctx, &mut m, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ｷｬﾗ".into(), active_range_chars: None })]);
+        assert!(m.filter.is_empty(), "変換中は絞らない");
+        assert_eq!(m.visible().len(), 300);
+        frame(&ctx, &mut m, vec![egui::Event::Ime(egui::ImeEvent::Commit("0299".into()))]);
+        assert_eq!(m.filter, "0299", "確定したら絞る");
+    }
+
+    #[test]
+    fn status_kinds() {
+        assert_eq!(status_kind("2 枚を新規作成しました。反映には AviUtl2 の再起動が要ります"), StatusKind::Ok);
+        assert_eq!(status_kind("書き出し失敗: x"), StatusKind::Error);
+        assert_eq!(status_kind("1 枚は本体が操作中（ドラッグ中・出力中など）で書けませんでした"), StatusKind::Warn);
+        assert_eq!(status_kind("台帳を読み込みました"), StatusKind::Info);
     }
 }

@@ -1,0 +1,3 @@
+# VC++ ランタイム (vcruntime140.dll など) を DLL に内包する。入っていない PC でも読み込めるようにする（サイズは約 +1%）。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

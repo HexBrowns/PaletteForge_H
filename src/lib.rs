@@ -11,12 +11,17 @@
 //! 同じロジックの CLI 版が `AI/tools/make_theme_palette.py` と
 //! `AI/tools/build_palettes.py` にあり、**台帳ファイルは共通**。
 
+mod colors;
+mod egui_input;
+mod ui_theme;
 pub mod color;
 pub mod line_edit;
 pub mod model;
 pub mod storage;
 pub mod theme;
 pub mod view;
+mod hexbrowns_mark;
+mod startup;
 mod host_fonts;
 
 #[cfg(not(test))]
@@ -94,7 +99,7 @@ mod plugin {
                 return Ok(());
             }
             let state = Arc::clone(&self.state);
-            *guard = Some(aviutl2_eframe::EframeWindow::new(
+            *guard = Some(crate::startup::window(
                 "PaletteForge_H",
                 move |cc, handle| Ok(Box::new(PaletteForgeApp::new(cc, handle, state))),
             )?);
@@ -107,6 +112,7 @@ mod plugin {
         fn new(_info: aviutl2::AviUtl2Info) -> AnyResult<Self> {
             let init_t0 = std::time::Instant::now();
             init_logging();
+            crate::startup::kick_siblings();
             tracing::info!("PaletteForge_H v{} 初期化", env!("CARGO_PKG_VERSION"));
             Ok(Self {
                 window: Mutex::new(None),
@@ -159,3 +165,6 @@ mod plugin {
 
     aviutl2::register_generic_plugin!(PaletteForgePlugin);
 }
+
+// 本体が読み込む前に、兄弟のプラグインがこの窓を先に作れるようにする（startup.rs）
+export_prewarm!("PaletteForge_H");
