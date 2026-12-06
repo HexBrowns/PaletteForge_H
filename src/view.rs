@@ -19,6 +19,8 @@ use crate::ui_theme::{self, StatusKind};
 
 const CELL: f32 = 21.0;
 const ROW_LABEL_W: f32 = 86.0;
+/// 狭いときの見本のマスの間隔
+const NARROW_CELL_GAP: f32 = 2.0;
 /// 台帳の 1 行の高さ（`show_rows` で見えている行だけを描くため、全行をこの高さにそろえる）
 const LEDGER_ROW_H: f32 = ui_theme::MIN_HIT;
 /// 色の名前の欄の幅
@@ -62,25 +64,40 @@ fn color_row(ui: &mut egui::Ui, label: &str, rgb: &mut [u8; 3]) {
 fn swatch_grid(ui: &mut egui::Ui, pal: &Palette, title: &str) {
     ui.vertical(|ui| {
         ui.label(egui::RichText::new(title).strong());
+        // 行の名前と 8 マスが横に入らないときは、名前を行の上に置き、マスと間隔を残りの幅に合わせる
+        let columns = STEP_NAMES.len() as f32;
+        let narrow = ui.available_width() < ROW_LABEL_W + columns * (CELL + ui.spacing().item_spacing.x);
+        let mut cell = CELL;
+        if narrow {
+            ui.spacing_mut().item_spacing.x = NARROW_CELL_GAP;
+            cell = ((ui.available_width() - (columns - 1.0) * NARROW_CELL_GAP) / columns).floor().min(CELL);
+        }
         ui.horizontal(|ui| {
-            ui.add_space(ROW_LABEL_W);
+            if !narrow {
+                ui.add_space(ROW_LABEL_W);
+            }
             for (i, name) in STEP_NAMES.iter().enumerate() {
                 ui.add_sized(
-                    [CELL, 14.0],
+                    [cell, 14.0],
                     egui::Label::new(egui::RichText::new(format!("{}", i + 1)).small()),
                 )
                 .on_hover_text(*name);
             }
         });
         for row in pal.rows.iter() {
+            if narrow {
+                ui.small(&row.role);
+            }
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [ROW_LABEL_W, CELL],
-                    egui::Label::new(egui::RichText::new(&row.role).small()),
-                );
+                if !narrow {
+                    ui.add_sized(
+                        [ROW_LABEL_W, CELL],
+                        egui::Label::new(egui::RichText::new(&row.role).small()),
+                    );
+                }
                 for (ci, sw) in row.colors.iter().enumerate() {
                     let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(CELL, CELL), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(cell, cell), egui::Sense::hover());
                     ui.painter().rect_filled(
                         rect,
                         egui::CornerRadius::same(2),
